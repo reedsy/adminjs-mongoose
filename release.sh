@@ -1,21 +1,52 @@
 #!/bin/bash
 
+set -eo pipefail
+
+PACKAGE=$(node -p "require('./package.json').name")
 VERSION=$(node -p "require('./package.json').version")
 
-git config --local user.email "github@reedsy.com"
-git config --local user.name "GitHub Action"
-git fetch --tags
-VERSION_COUNT=$(git tag --list $VERSION | wc -l)
-
-if [ $VERSION_COUNT -gt 0 ]
+if [ -n "$(npm view "$PACKAGE@$VERSION" version 2> /dev/null)" ]
 then
-  echo "Version $VERSION already deployed."
+  PUBLISHED_COMMIT=$(npm view "$PACKAGE@$VERSION" gitHead)
+
+  if [ -z "$PUBLISHED_COMMIT" ]
+  then
+    echo "Version $VERSION is published without a gitHead." >&2
+    exit 1
+  fi
+
+  git fetch --quiet --depth=1 origin "$PUBLISHED_COMMIT"
+
+  if ! git push origin "$PUBLISHED_COMMIT:refs/tags/$VERSION"
+  then
+    echo "Could not tag $PUBLISHED_COMMIT, which published $VERSION: if origin's $VERSION tag points elsewhere, delete it, then re-run all jobs." >&2
+    exit 1
+  fi
+
+  echo "Version $VERSION already published."
   exit 0
-else
-  echo "Deploying version $VERSION"
 fi
 
-git tag $VERSION
-git push origin refs/tags/$VERSION
+PUBLISHED_VERSIONS=$(npm view "$PACKAGE" versions --json | jq --raw-output '.[]')
+HIGHEST_VERSION=$(npx --no -- semver $PUBLISHED_VERSIONS "$VERSION" | tail -n 1)
 
+if [ "$HIGHEST_VERSION" != "$VERSION" ]
+then
+  COMMIT=$(git rev-parse HEAD)
+  BRANCH_TIP=$(git ls-remote --exit-code origin "${GITHUB_REF:?}" | cut -f1)
+
+  if [ "$COMMIT" != "$BRANCH_TIP" ]
+  then
+    echo "Version $VERSION superseded by a newer published version."
+    exit 0
+  fi
+fi
+
+echo "Publishing version $VERSION"
 npm publish
+
+if ! git push origin "HEAD:refs/tags/$VERSION"
+then
+  echo "Published $VERSION but could not tag it: re-run all jobs to retry." >&2
+  exit 1
+fi
